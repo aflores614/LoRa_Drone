@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+command_key.txt
+command_state.json
+*.bak
+*.corrupt
+*.tmp

@@ -5,18 +5,23 @@
 -- flight mode to GUIDED, sends a takeoff command
 -- (MAV_CMD_NAV_TAKEOFF), and monitors altitude through 
 -- GLOBAL_POSITION_INT messages until the target is reached 
--- or a timeout occurs.
+-- or a timeout occurs. Returns True only if the altitude was reached.
 ................................................................"""
-from pymavlink import mavutil
-from set_mode import set_mode
+import logging
 import time
-def takeoff(master,altitude):
-    
-    if not set_mode(master,'GUIDED'):
-        print("Failed to set GUIDED mode. Check GPS signal, pre-arm checks, and parameters.")
-        return
 
-    
+from pymavlink import mavutil
+
+from config import get_config
+from mav_utils import get_relative_alt, request_position_stream
+from set_mode import set_mode
+
+
+def takeoff(master, altitude):
+    if not set_mode(master, 'GUIDED'):
+        print("Failed to set GUIDED mode. Check GPS signal, pre-arm checks, and parameters.")
+        return False
+
     master.mav.command_long_send(
         master.target_system,
         master.target_component,
@@ -25,22 +30,12 @@ def takeoff(master,altitude):
         0, 0, 0, 0, 0, 0,
         altitude)
 
-    master.mav.request_data_stream_send(
-        master.target_system,
-        master.target_component,
-        mavutil.mavlink.MAV_DATA_STREAM_POSITION,
-        1,
-        1)
-    start_time = time.time()
-    timeout = 10
-    while True:
-        msg = master.recv_match(type='GLOBAL_POSITION_INT', blocking=True)
-        if msg:
-            relative_altitude = msg.relative_alt/ 1000.0  # Altitude in meters
-            if relative_altitude >= altitude - 0.1:  # Allow a small margin                
-                break
-            if time.time() - start_time > timeout:
-                return   
-        time.sleep(1)
-
- 
+    request_position_stream(master)
+    end_time = time.time() + get_config()["flight"]["takeoff_timeout_s"]
+    while time.time() < end_time:
+        relative_altitude = get_relative_alt(master, timeout_s=2)
+        if relative_altitude is not None and relative_altitude >= altitude - 0.1:  # Allow a small margin
+            return True
+        time.sleep(0.5)
+    logging.warning("Takeoff altitude %.1f m not reached within timeout", altitude)
+    return False

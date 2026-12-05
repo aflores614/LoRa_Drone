@@ -1,58 +1,40 @@
 import RPi.GPIO as GPIO
 import time
-import threading
-from lidar_distance import get_distance
 
-# Set GPIO numbering mode
-GPIO.setmode(GPIO.BCM)
-
-# Define GPIO pin for the servo signal
+# Servo that sweeps the LiDAR (not used by main.py). Nothing touches the GPIO
+# until init_servo() is called, and the pin clashes with the HC-SR04 north echo
+# pin in distance_sensor.py (both use GPIO 26), so use only one of them.
 servo_pin = 26  # Change to the pin you're using
+pwm = None
 
-# Set up the GPIO pin for output
-GPIO.setup(servo_pin, GPIO.OUT)
 
-# Set up PWM on the servo pin, with a 50Hz frequency
-pwm = GPIO.PWM(servo_pin, 50)  # 50Hz is the typical frequency for servos
-pwm.start(0)  # Start PWM with 0% duty cycle (off)
+def init_servo():
+    global pwm
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(servo_pin, GPIO.OUT)
+    pwm = GPIO.PWM(servo_pin, 50)  # 50Hz is the typical frequency for servos
+    pwm.start(0)  # Start PWM with 0% duty cycle (off)
+
 
 def set_servo_angle(angle):
-  try:
-    duty = 2 + (angle / 18)   # Convert angle to duty cycle
-    GPIO.output(servo_pin, True)
-    pwm.ChangeDutyCycle(duty)
-    time.sleep(0.1)
-    GPIO.output(servo_pin, False)
-    pwm.ChangeDutyCycle(duty)
-  except Exception as e:
+    try:
+        duty = 2 + (angle / 18)   # Convert angle to duty cycle
+        GPIO.output(servo_pin, True)
+        pwm.ChangeDutyCycle(duty)
+        time.sleep(0.1)
+        GPIO.output(servo_pin, False)
+        pwm.ChangeDutyCycle(duty)
+    except Exception as e:
         print(f"Error in set_servo_angle: {e}")
 
 
-def lidar_motor(): 
- 
- 
-    while True:
-            #angle = 90  # Move servo to 90 degrees
-            #set_servo_angle(angle)
-        
-            
-            
-            for angle in range(80, 100, 1):  # Increase angle from 0 to 180
+def lidar_motor():
+    init_servo()
+    try:
+        while True:
+            for angle in range(80, 100, 1):
                 set_servo_angle(angle)
                 time.sleep(0.1)  # Adjust the delay to control speed
-              
-        # Sweep from 180 to 0 degrees
-           # for angle in range(100, 80, -5):  # Decrease angle from 180 to 0
-            ##   time.sleep(1)  
-              
-         
-            
-            
-            
-            
-#servo_thread = threading.Thread(target=lidar_motor)
-#servo_thread.start()
-#while True:
-   
- #   dist_front = get_distance()
-  #  print(dist_front)
+    finally:
+        pwm.stop()
+        GPIO.cleanup()

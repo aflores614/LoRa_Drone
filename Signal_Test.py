@@ -2,79 +2,109 @@
 -- Engineer: Andres Flores
 -- Description: script performs a signal connection test for
 -- a drone using LoRa communication, with a thread that monitors 
--- the signal and triggers a safe landing if the connection is lost
+-- the signal. When the ground station stops answering, the thread
+-- sets flight_state.link_lost; the flight functions then return
+-- LINK_LOST and the main thread brings the drone home. The thread
+-- never sends MAVLink commands itself (the main thread owns the
+-- MAVLink connection).
+-- Use link_monitor() around any flight action; it starts the thread
+-- and always stops it (and waits for it) afterwards, so the monitor
+-- and the menu never read the LoRa port at the same time.
 ................................................................"""
-from pymavlink import mavutil
-import time
-import serial
-import sys
-from connect_to_vehicle import connect_to_vehicle
-from set_movment import  fly_to_waypoint
-from land import land
-from get_location import get_location
+import logging
 import threading
-from LoRa_Commands import send_command, get_address, get_network, read_command,set_parameter
+import time
+from contextlib import contextmanager
+
+import serial
+
+import flight_state
+from config import get_config
+from LoRa_Commands import send_command, read_packet, last_rx_time
 
 thread_stop_event = threading.Event()
+_thread = None
+_ser = None
 
-def rx_test(ser):
-    end_time = time.time() + 1
-    while time.time() < end_time: #1 seconds wait time
-        string = ser.readline()
-        c = string.decode("utf-8")    
-        if c != "" and c.startswith('+RCV='):
-                parts = c.split(',')
-                sender_id = parts[0].split('=')[1]  
-                message_length = parts[1]           
-                message_payload = parts[2]          
-                rssi = parts[3]                     
-                snr = parts[4]                               
-                return True                
-    return False
+
+def rx_test(ser, timeout_s=None):
+    """True if any packet (including a signed ground-station command) arrived in time."""
+    if timeout_s is None:
+        timeout_s = get_config()["link_monitor"]["rx_timeout_s"]
+    started = time.time()
+    read_packet(ser, timeout_s)
+    return last_rx_time() >= started
+
 
 def tx_test(ser, GC_Address):
     send_command(ser, GC_Address, "TEST: ")
-    rx = rx_test(ser)
-    return rx
+    return rx_test(ser)
 
 
-def signal_connection(master, ser, home_lat, home_lon, GC_Address, altitude):
+def signal_connection(ser, GC_Address):
+    monitor = get_config()["link_monitor"]
     signal_loss = 0
     while not thread_stop_event.is_set():
-        signal_connect = tx_test(ser, GC_Address)
-        print(signal_connect)
-        if(signal_connect == False):
-            signal_loss += 1            
-            if ( signal_loss == 2):
-                print("loss Connection")
-                fly_to_waypoint(master, home_lat, home_lon, altitude )
-                land(master)
-                print("land safe")
-                sys.exit()
-        
-        else:            
-            print("signal Connect")
+        try:
+            signal_connect = tx_test(ser, GC_Address)
+        except (serial.SerialException, OSError) as exc:
+            logging.error("Link monitor serial error: %s", exc)
+            signal_connect = False
+        if signal_connect:
             signal_loss = 0
-        time.sleep(0.5)
-def start_thread_singal_connection(master, ser, home_lat, home_lon, GC_Address, altitude):
-    signal_thread = threading.Thread(target=signal_connection, args=(master, ser, home_lat, home_lon, GC_Address, altitude))
-    signal_thread.start() 
+        else:
+            signal_loss += 1
+            logging.warning("LoRa link: no reply (%d/%d)", signal_loss, monitor["loss_count_to_rth"])
+            if signal_loss >= monitor["loss_count_to_rth"]:
+                logging.error("LoRa link lost")
+                flight_state.link_lost.set()
+                return
+        thread_stop_event.wait(monitor["period_s"])
+
+
+def start_thread_singal_connection(ser, GC_Address):
+    """Start the monitor (if enabled). Returns the thread, or None if disabled."""
+    global _thread, _ser
+    if not get_config()["features"]["link_loss_monitor"]:
+        return None
+    if _thread is not None and _thread.is_alive():
+        return _thread
+    thread_stop_event.clear()
+    _ser = ser
+    _thread = threading.Thread(target=signal_connection, args=(ser, GC_Address),
+                               name="link-monitor", daemon=True)
+    _thread.start()
+    return _thread
+
 
 def stop_signal_connection_thread():
-    thread_stop_event.set()          
+    """Stop the monitor and wait until it has really finished."""
+    global _thread
+    thread_stop_event.set()
+    thread = _thread
+    if thread is not None:
+        thread.join(timeout=get_config()["link_monitor"]["rx_timeout_s"]
+                    + get_config()["lora"]["tx_gap_s"] + 2)
+        _thread = None
+    if _ser is not None:
+        try:
+            _ser.reset_input_buffer()  # drop late replies so they are not read as operator input
+        except Exception:
+            pass
+
+
+@contextmanager
+def link_monitor(ser, GC_Address):
+    start_thread_singal_connection(ser, GC_Address)
+    try:
+        yield
+    finally:
+        stop_signal_connection_thread()
+
 
 if __name__ == "__main__":
-    serial_port = '/dev/ttyUSB1'
-    baud_rate = 115200  # Default baud rate for RYLR998
-    GC_Address = 2
-    altitude = 2 #defalut altitude
-    ser = serial.Serial(serial_port, baud_rate, timeout=1)
-    master = connect_to_vehicle()
-    ADDRESS = get_address(ser)
-    print("The ADDRESS is:", ADDRESS)    
-    network = get_network(ser)
-    print("The network is:", network)
-    home_lat, home_lon, home_alt = get_location(master)
-    start_thread_singal_connection(master, ser, home_lat, home_lon, GC_Address, altitude)
-    time.sleep(40)
-    stop_signal_connection_thread()
+    lora = get_config()["lora"]
+    ser = serial.Serial(lora["port"], lora["baud"], timeout=1)
+    with link_monitor(ser, lora["ground_address"]):
+        time.sleep(40)
+    print("link lost:", flight_state.link_lost.is_set())

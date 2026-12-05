@@ -2,73 +2,81 @@
 -- Engineer: Andres Flores
 -- Description:cript retrieves the GPS location of a drone 
 -- using MAVLink commands while monitoring the health of GPS data. 
--- If valid GPS data is unavailable after multiple attempts, it 
--- initiates an emergency landing and logs the issue, ensuring 
--- safety during operation also calculate new coordinate waypoints
+-- If valid GPS data is unavailable it raises GPSError so the caller
+-- decides what to do (the flight code never lands from in here),
+-- also calculate new coordinate waypoints
 ................................................................"""
-from pymavlink import mavutil
-from LoRa_Commands import send_command
-import serial
-from land import land
 import logging
 import math
+import time
 
-num_try = 0
-max_try = 10
+from pymavlink import mavutil
 
-GC_Address = 2
-serial_port = '/dev/ttyUSB0'
-baud_rate = 115200  # Default baud rate for RYLR998
-ser = serial.Serial(serial_port, baud_rate, timeout=1)
+from config import get_config
+from LoRa_Commands import notify
 
-def get_location(master):    
+EARTH_RADIUS_M = 6378137.0
+
+
+class GPSError(Exception):
+    pass
+
+
+def request_gps_stream(master):
+    """Ask the autopilot for GPS_RAW_INT at 1 Hz (once per connection)."""
+    if getattr(master, "_gps_interval_requested", False):
+        return
     master.mav.command_long_send(
             master.target_system,
             master.target_component,
             mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
             0,
             mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT, 1000000,
-            0,0,0,0,0,0
+            0, 0, 0, 0, 0, 0
     )
-    while True:
-        
-        msg = master.recv_match(type = 'GPS_RAW_INT', blocking = True, timeout = 1)  
-               
+    master._gps_interval_requested = True
+
+
+def get_location(master, timeout_s=None):
+    """Return (lat, lon, alt) from a valid GPS fix; raise GPSError if none within timeout_s."""
+    flight = get_config()["flight"]
+    if timeout_s is None:
+        timeout_s = flight["gps_timeout_s"]
+    request_gps_stream(master)
+    end_time = time.time() + timeout_s
+    last_notice = 0.0
+    while time.time() < end_time:
+        msg = master.recv_match(type='GPS_RAW_INT', blocking=True, timeout=1)
         if msg is not None:
-            lat = msg.lat/1e7
-            lon = msg.lon/1e7
-            alt = msg.alt/1e3 
-            if(lat == 0.0 or lon == 0.0 or alt == 0.0):
-                    logging.info("INFO:GPS Bad Health EMERGENCY Landing")
-                    send_command(ser, GC_Address, "INFO:GPS Bad Health")
-                    send_command(ser, GC_Address, "INFO:EMERGENCY Landing")
-                    land(master)                
-                
-            else:
-                    return lat, lon, alt 
-            
-        elif(num_try < max_try):
+            lat = msg.lat / 1e7
+            lon = msg.lon / 1e7
+            alt = msg.alt / 1e3
+            if msg.fix_type >= flight["gps_min_fix_type"] and lat != 0.0 and lon != 0.0:
+                return lat, lon, alt
+            logging.info("INFO:GPS Bad Health (fix_type=%s)", msg.fix_type)
+        if time.time() - last_notice >= 5:
             logging.info("INFO.WAITING FOR GPS")
-            send_command(ser, GC_Address, "INFO:Waiting For Location" )
-            num_try += 1
-        else:
-            logging.info("INFO:GPS NOT Responding EMERGENCY Landing")
-            send_command(ser, GC_Address, "INFO:GPS NOT Responding")           
-            send_command(ser, GC_Address, "INFO:EMERGENCY Landing")
+            notify("INFO:Waiting For Location")
+            last_notice = time.time()
+    notify("INFO:GPS NOT Responding")
+    raise GPSError("No valid GPS position within %.0f s" % timeout_s)
 
-def get_waypoint(master, distance, angle):
-    lat,lon, alt = get_location(master)     
-    Earth_R = 6378137.0
 
-    lat = math.radians(lat)
-    lon = math.radians(lon)
-    offset = distance/Earth_R
-    New_lat = lat + (offset * math.cos(angle))
-    New_lon = lon + (offset * (math.sin(angle)/math.cos(lat)))
+def offset_position(lat, lon, distance, angle_deg):
+    """Point `distance` metres from (lat, lon) at `angle_deg` (0 = north, 90 = east)."""
+    angle = math.radians(angle_deg)
+    lat_r = math.radians(lat)
+    lon_r = math.radians(lon)
+    offset = distance / EARTH_RADIUS_M
+    new_lat = lat_r + offset * math.cos(angle)
+    new_lon = lon_r + offset * (math.sin(angle) / math.cos(lat_r))
+    return math.degrees(new_lat), math.degrees(new_lon)
 
-    New_lat = math.degrees(New_lat) 
-    New_lon = math.degrees(New_lon) 
 
-    return New_lat, New_lon
-
-            
+def get_waypoint(master, distance, angle, origin=None):
+    """Waypoint `distance` m from `origin` (default: current position) at `angle` degrees."""
+    if origin is None:
+        lat, lon, alt = get_location(master)
+    else:
+        lat, lon = origin
+    return offset_position(lat, lon, distance, angle)
